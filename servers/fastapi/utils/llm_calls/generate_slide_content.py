@@ -1,20 +1,23 @@
+import asyncio
 import json
 from datetime import datetime
 from typing import Optional
 
-from llmai import get_client
 from llmai.shared import JSONSchemaResponse, Message, SystemMessage, UserMessage
 
 from models.presentation_layout import SlideLayoutModel
 from models.presentation_outline_model import SlideOutlineModel
 from utils.llm_client_error_handler import handle_llm_client_exceptions
-from utils.llm_config import get_llm_config
-from utils.llm_provider import get_model
+from services.configured_llm import resolve_configured_llm
 from utils.llm_utils import DisconnectChecker, generate_structured_with_schema_retries
 from utils.schema_utils import (
     add_field_in_schema,
+    clamp_strings_to_schema_max_length,
+    drop_repeated_table_header_rows,
     ensure_array_schemas_have_items,
     remove_fields_from_schema,
+    remove_string_length_limits,
+    strip_code_fence_markers,
 )
 
 SLIDE_CONTENT_SYSTEM_PROMPT = r"""
@@ -47,6 +50,9 @@ You need to generate structured content json based on the schema.
 - Output fields must contain only audience-facing content and data. For chart fields,
   populate the requested labels, series, and values rather than text such as "create a
   bar chart" or "show this data as a graph".
+- Never invent quotes, testimonials, named people, job titles, or attributions that are
+  not in the slide content or user instructions. If a field asks for a quote, person, or
+  role that is not given, use a statement and the organization or topic from the content.
 
 # Math Expression Rules
 - Wrap every LaTeX expression in `<latex>` and `</latex>` inside the generated string.
@@ -118,7 +124,9 @@ def get_system_prompt(
 ):
     markdown_emphasis_rules = (
         "- Strictly use markdown to emphasize important points, by bolding or "
-        "italicizing the part of text."
+        "italicizing the part of text.\n"
+        "- Bold and italic are the only markdown rendered in text fields. Never "
+        "use code fences (```), headings or links; write code as plain lines."
     )
 
     user_instructions = f"# User Instructions:\n{instructions}" if instructions else ""
@@ -241,13 +249,15 @@ async def get_slide_content_from_type_and_outline(
     if response_schema is None:
         return {}
 
-    client = get_client(config=get_llm_config())
-    model = get_model()
+    resolved = await asyncio.to_thread(resolve_configured_llm)
+    client, model = resolved.client, resolved.model
 
     try:
+        # Length limits are validated (and retried) here instead of being
+        # enforced by the provider, which would stop strings mid-word.
         response_format = JSONSchemaResponse(
             name="response",
-            json_schema=response_schema,
+            json_schema=remove_string_length_limits(response_schema),
             strict=True,
         )
         messages = get_messages(
@@ -260,7 +270,7 @@ async def get_slide_content_from_type_and_outline(
             slide_number=slide_number,
         )
 
-        return await generate_structured_with_schema_retries(
+        content = await generate_structured_with_schema_retries(
             client,
             model,
             messages=messages,
@@ -269,6 +279,10 @@ async def get_slide_content_from_type_and_outline(
             strict=False,
             validate_schema=True,
             disconnect_checker=disconnect_checker,
+        )
+        return clamp_strings_to_schema_max_length(
+            drop_repeated_table_header_rows(strip_code_fence_markers(content)),
+            response_schema,
         )
 
     except Exception as e:

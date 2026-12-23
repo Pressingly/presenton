@@ -7,6 +7,7 @@ import struct
 import tempfile
 import zipfile
 from functools import lru_cache
+from importlib.resources import files
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 from pydantic import BaseModel
@@ -14,7 +15,6 @@ from pptx import Presentation
 from fontTools.ttLib import TTFont
 
 DEFAULT_GOOGLE_FONT_WEIGHTS = (400, 700)
-STATIC_FONT_CATALOG_PATH = Path(__file__).resolve().parent.parent / "assets" / "fonts.json"
 PPT_NS = {
     "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
     "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
@@ -107,6 +107,8 @@ _STYLE_TOKENS = {
     "heavy",
 }
 _STYLE_MODIFIERS = {"semi", "demi", "extra", "ultra"}
+# Family names whose last word is also a style token; keep that word.
+_FAMILIES_ENDING_IN_STYLE_WORD = ("times new roman",)
 
 
 def _clean_font_metadata_string(value: str) -> str:
@@ -133,9 +135,18 @@ def normalize_font_family_name(raw_name: str) -> str:
         return raw_name
     name = raw_name.replace("_", " ").replace("-", " ")
     name = re.sub(r"(?<=[a-z0-9])([A-Z])", r" \1", name)
-    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", name)
+    name = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", name)
     name = re.sub(r"\s+", " ", name).strip()
     lower_name = name.lower()
+    for family in _FAMILIES_ENDING_IN_STYLE_WORD:
+        if lower_name == family or (
+            lower_name.startswith(family + " ")
+            and all(
+                tok in _STYLE_TOKENS or tok in _STYLE_MODIFIERS
+                for tok in lower_name[len(family) :].split()
+            )
+        ):
+            return name[: len(family)]
     for style in sorted(_STYLE_TOKENS, key=len, reverse=True):
         if lower_name.endswith(" " + style):
             name = name[: -(len(style) + 1)]
@@ -161,7 +172,8 @@ def normalize_font_family_name(raw_name: str) -> str:
 @lru_cache(maxsize=1)
 def get_static_font_catalog() -> Dict[str, Tuple[str, str]]:
     """Return normalized family names mapped to packaged font names and URLs."""
-    with STATIC_FONT_CATALOG_PATH.open(encoding="utf-8") as font_file:
+    catalog_resource = files("templates").joinpath("assets", "fonts.json")
+    with catalog_resource.open(encoding="utf-8") as font_file:
         raw_catalog = json.load(font_file)
     catalog: Dict[str, Tuple[str, str]] = {}
     for item in raw_catalog:
@@ -178,6 +190,104 @@ def get_static_font_url(font_name: str) -> Optional[str]:
     normalized = normalize_font_family_name(font_name).casefold()
     entry = get_static_font_catalog().get(normalized)
     return entry[1] if entry else None
+
+
+# Common Office and OS fonts that neither the Docker image nor the packaged
+# catalog ships. Each maps to a packaged family of the same kind with similar
+# proportions, so templates using them render close to the original instead of
+# being flagged as missing. Decks keep the original name, so PowerPoint still
+# uses the real font on machines that have it.
+_SYSTEM_FONT_SUBSTITUTES: Dict[str, str] = {
+    # Neo-grotesque sans: Roboto matches Arial's width and x-height closely.
+    "Arial": "Roboto",
+    "Arial MT": "Roboto",
+    "Arial Nova": "Roboto",
+    "Arial Unicode MS": "Roboto",
+    "Helvetica": "Roboto",
+    "Helvetica Neue": "Roboto",
+    "Liberation Sans": "Roboto",
+    "Arimo": "Roboto",
+    "Nimbus Sans": "Roboto",
+    "Nimbus Sans L": "Roboto",
+    "Aptos": "Roboto",
+    # Calibri is narrower than Arial; Source Sans 3 is a humanist sans of
+    # similar width.
+    "Calibri": "Source Sans 3",
+    "Carlito": "Source Sans 3",
+    # Humanist sans.
+    "Segoe UI": "Open Sans",
+    "Verdana": "Open Sans",
+    "Tahoma": "Open Sans",
+    "Trebuchet MS": "Open Sans",
+    "Lucida Sans": "Open Sans",
+    "Lucida Sans Unicode": "Open Sans",
+    "Lucida Grande": "Open Sans",
+    "Gill Sans": "Open Sans",
+    "Gill Sans MT": "Open Sans",
+    "Corbel": "Open Sans",
+    "Candara": "Open Sans",
+    # Geometric sans.
+    "Century Gothic": "Montserrat",
+    "Futura": "Montserrat",
+    "Avenir": "Montserrat",
+    "Avenir Next": "Montserrat",
+    "Impact": "Anton",
+    # Serif.
+    "Times New Roman": "Newsreader",
+    "Times": "Newsreader",
+    "Liberation Serif": "Newsreader",
+    "Tinos": "Newsreader",
+    "Nimbus Roman": "Newsreader",
+    "Cambria": "Source Serif 4",
+    "Caladea": "Source Serif 4",
+    "Constantia": "Source Serif 4",
+    "Georgia": "Lora",
+    "Garamond": "EB Garamond",
+    "Book Antiqua": "EB Garamond",
+    "Palatino": "EB Garamond",
+    "Palatino Linotype": "EB Garamond",
+    # Monospace.
+    "Courier New": "Cutive Mono",
+    "Courier": "Cutive Mono",
+    "Liberation Mono": "Cutive Mono",
+    "Cousine": "Cutive Mono",
+    "Nimbus Mono": "Cutive Mono",
+    "Consolas": "Inconsolata",
+    "Lucida Console": "Source Code Pro",
+    "Menlo": "Source Code Pro",
+    "Monaco": "Source Code Pro",
+    "Andale Mono": "Source Code Pro",
+    # Handwriting.
+    "Comic Sans MS": "Coming Soon",
+}
+
+
+@lru_cache(maxsize=1)
+def _system_font_substitute_lookup() -> Dict[str, str]:
+    return {
+        normalize_font_family_name(font_name).casefold(): substitute
+        for font_name, substitute in _SYSTEM_FONT_SUBSTITUTES.items()
+    }
+
+
+def get_system_font_substitute(font_name: str) -> Optional[Tuple[str, str]]:
+    """Return the packaged (family, url) that stands in for a common system font."""
+    normalized = normalize_font_family_name(font_name).casefold()
+    substitute = _system_font_substitute_lookup().get(normalized)
+    if not substitute:
+        return None
+    return get_static_font_catalog().get(
+        normalize_font_family_name(substitute).casefold()
+    )
+
+
+def resolve_font_asset_url(font_name: str) -> Optional[str]:
+    """Resolve a font to a packaged asset URL, using a substitute for common system fonts."""
+    static_font_url = get_static_font_url(font_name)
+    if static_font_url:
+        return static_font_url
+    substitute = get_system_font_substitute(font_name)
+    return substitute[1] if substitute else None
 
 
 def build_google_fonts_stylesheet_url(
@@ -875,9 +985,9 @@ async def get_available_and_unavailable_fonts_for_pptx(
 
     for font, variants in sorted(fonts_to_check.items()):
         normalized_font_variants = normalize_font_variants(variants)
-        static_font_url = get_static_font_url(font)
-        if static_font_url:
-            available_fonts.append((font, static_font_url, normalized_font_variants))
+        font_url = resolve_font_asset_url(font)
+        if font_url:
+            available_fonts.append((font, font_url, normalized_font_variants))
         else:
             unavailable_fonts.append((font, None, normalized_font_variants))
 
